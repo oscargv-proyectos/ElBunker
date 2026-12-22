@@ -1,0 +1,149 @@
+rules_version = '2';
+
+// Reglas de seguridad de El Bunker.
+// Roles (en usuarios/{uid}.rol): admin · autorizado · socio · pendiente
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function autenticado() { return request.auth != null; }
+    function rutaUsuario(uid) { return /databases/$(database)/documents/usuarios/$(uid); }
+    function tienePerfil() { return autenticado() && exists(rutaUsuario(request.auth.uid)); }
+    function rol() { return tienePerfil() ? get(rutaUsuario(request.auth.uid)).data.rol : 'ninguno'; }
+    function esAdmin() { return rol() == 'admin'; }
+    function puedeEditar() { return rol() in ['admin', 'autorizado']; }
+    function puedeVer() { return rol() in ['admin', 'autorizado', 'socio']; }
+
+    function nuevo() { return request.resource.data; }
+    // Cada escritura debe sellar actualizadoEn con la hora del servidor (sincronización incremental)
+    function sellado() { return nuevo().actualizadoEn == request.time; }
+    function esMes(v) { return v is string && v.matches('^[0-9]{4}-(0[1-9]|1[0-2])$'); }
+    function esFecha(v) { return v is string && v.matches('^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$'); }
+    function esImporte(v) { return v is int && v > 0 && v < 100000000; }
+    function texto(v, max) { return v is string && v.size() <= max; }
+
+    // ---------- Datos de las cuentas ----------
+    match /socios/{id} {
+      allow read: if puedeVer();
+      allow create, update: if puedeEditar() && sellado()
+        && texto(nuevo().nombre, 60) && nuevo().nombre.size() > 0
+        && nuevo().periodos is list;
+      allow delete: if esAdmin();
+    }
+
+    match /movimientos/{id} {
+      allow read: if puedeVer();
+      allow create, update: if puedeEditar() && sellado() && movimientoValido(nuevo());
+      allow delete: if esAdmin();
+    }
+    function movimientoValido(d) {
+      return d.tipo in ['pago', 'ingreso', 'gasto', 'ajuste']
+        && esFecha(d.fecha)
+        && texto(d.nota, 300)
+        && (
+          (d.importe is int && d.importe < 100000000 && d.importe > -100000000
+            && (d.tipo == 'ajuste' ? d.importe != 0 : d.importe > 0))
+          // pagos importados del Excel: "una cuota del mes X" (el importe sale de la cuota de ese mes)
+          || (d.importe == null && d.tipo == 'pago' && esMes(d.cuotaDe))
+        )
+        && (d.tipo != 'pago' || d.socioId is string);
+    }
+
+    match /cuotas/{id} {
+      allow read: if puedeVer();
+      allow create, update: if puedeEditar() && sellado() && esImporte(nuevo().importe) && esMes(nuevo().desde);
+      allow delete: if esAdmin();
+    }
+
+    match /categorias/{id} {
+      allow read: if puedeVer();
+      allow create, update: if puedeEditar() && sellado()
+        && texto(nuevo().nombre, 40) && nuevo().nombre.size() > 0
+        && nuevo().tipo in ['ingreso', 'gasto'] && nuevo().activa is bool;
+      allow delete: if esAdmin();
+    }
+
+    match /gastosFijos/{id} {
+      allow read: if puedeVer();
+      allow create, update: if puedeEditar() && sellado()
+        && texto(nuevo().nombre, 60) && nuevo().importes is list && esMes(nuevo().desde);
+      allow delete: if esAdmin();
+    }
+
+    // Tablón: avisos para los socios y dudas por resolver
+    match /tablon/{id} {
+      allow read: if puedeVer();
+      allow create, update: if puedeEditar() && sellado()
+        && texto(nuevo().titulo, 120) && nuevo().titulo.size() > 0
+        && texto(nuevo().texto, 4000) && nuevo().tipo in ['aviso', 'duda'];
+      allow delete: if esAdmin();
+    }
+
+    // ---------- Bebidas ----------
+    match /bebidas/{id} {
+      allow read: if puedeVer();
+      allow create, update: if puedeEditar() && sellado()
+        && texto(nuevo().nombre, 40) && nuevo().nombre.size() > 0
+        && nuevo().precioVenta is int && nuevo().precioVenta >= 0 && nuevo().activa is bool;
+      allow delete: if esAdmin();
+    }
+
+    match /recuentos/{id} {
+      allow read: if puedeVer();
+      allow create, update: if puedeEditar() && sellado() && esFecha(nuevo().fecha) && nuevo().lineas is list;
+      allow delete: if esAdmin();
+    }
+
+    // ---------- Configuración ----------
+    match /config/app {
+      allow read: if puedeVer();
+      // El admin lo cambia todo; los autorizados solo el saldo inicial de caja.
+      allow create, update: if sellado() && (esAdmin()
+        || (puedeEditar() && resource != null
+            && nuevo().diff(resource.data).affectedKeys().hasOnly(['saldoInicial', 'actualizadoEn'])));
+      allow delete: if false;
+    }
+
+    // Marca de arranque: el primer usuario que se registra queda como administrador.
+    match /config/arranque {
+      allow read: if autenticado();
+      allow create: if autenticado()
+        && nuevo().admin == request.auth.uid
+        && getAfter(rutaUsuario(request.auth.uid)).data.rol == 'admin';
+      allow update, delete: if false;
+    }
+
+    // ---------- Registro de cambios (solo se añade) ----------
+    match /registro/{id} {
+      allow read: if puedeVer();
+      allow create: if puedeEditar() && nuevo().uid == request.auth.uid && nuevo().fecha == request.time;
+      allow update, delete: if false;
+    }
+
+    // ¿Hay que aprobar las cuentas nuevas? (lo decide el admin)
+    match /config/registro {
+      allow read: if autenticado();
+      allow write: if esAdmin();
+    }
+
+    // ---------- Usuarios ----------
+    match /usuarios/{uid} {
+      allow read: if (autenticado() && request.auth.uid == uid) || esAdmin();
+      allow create: if autenticado() && request.auth.uid == uid && texto(nuevo().nombre, 60) && (
+        // Normal: queda pendiente hasta que el admin la apruebe
+        nuevo().rol == 'pendiente'
+        // Si el admin ha quitado la aprobación, entra directamente como socio
+        || (nuevo().rol == 'socio'
+            && exists(/databases/$(database)/documents/config/registro)
+            && get(/databases/$(database)/documents/config/registro).data.aprobar == false)
+        // Primer usuario de la app: administrador
+        || (nuevo().rol == 'admin'
+            && !exists(/databases/$(database)/documents/config/arranque)
+            && getAfter(/databases/$(database)/documents/config/arranque).data.admin == uid)
+      );
+      allow update: if esAdmin()
+        || (autenticado() && request.auth.uid == uid
+            && nuevo().diff(resource.data).affectedKeys().hasOnly(['nombre']));
+      allow delete: if esAdmin() || (autenticado() && request.auth.uid == uid);
+    }
+  }
+}
